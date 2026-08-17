@@ -41,6 +41,7 @@ tiers:
 - plugins:
   - name: overcommit
   - name: drf
+  - name: nodegroupgrant
   - name: predicates
   - name: proportion
   - name: nodeorder

@@ -4607,6 +4607,7 @@ data:
       - name: overcommit
       - name: drf
         enablePreemptable: false
+      - name: nodegroupgrant
       - name: predicates
       - name: proportion
       - name: nodeorder
@@ -4627,6 +4628,9 @@ rules:
   - apiGroups: ["batch.volcano.sh"]
     resources: ["jobs/status"]
     verbs: ["update", "patch"]
+  - apiGroups: ["scheduling.platform.example.io"]
+    resources: ["nodegroupgrants"]
+    verbs: ["get", "list", "watch"]
   - apiGroups: [""]
     resources: ["events"]
     verbs: ["create", "list", "watch", "update", "patch"]

@@ -26,6 +26,7 @@ import (
 
 	"github.com/fsnotify/fsnotify"
 	"k8s.io/apimachinery/pkg/util/wait"
+	"k8s.io/client-go/dynamic"
 	"k8s.io/client-go/rest"
 	"k8s.io/klog/v2"
 
@@ -35,6 +36,7 @@ import (
 	"volcano.sh/volcano/pkg/scheduler/conf"
 	"volcano.sh/volcano/pkg/scheduler/framework"
 	"volcano.sh/volcano/pkg/scheduler/metrics"
+	"volcano.sh/volcano/pkg/scheduler/plugins/nodegroupgrant"
 )
 
 // Scheduler represents a "Volcano Scheduler".
@@ -53,6 +55,7 @@ type Scheduler struct {
 	configurations []conf.Configuration
 	metricsConf    map[string]string
 	dumper         schedcache.Dumper
+	nggManager     *nodegroupgrant.Manager
 }
 
 // NewScheduler returns a Scheduler
@@ -68,12 +71,22 @@ func NewScheduler(config *rest.Config, opt *options.ServerOption) (*Scheduler, e
 	}
 
 	cache := schedcache.New(config, opt.SchedulerNames, opt.DefaultQueue, opt.NodeSelector, opt.NodeWorkerThreads, opt.IgnoredCSIProvisioners, opt.ResyncPeriod, opt.ResourceSyncTimeout)
+	dynamicClient, err := dynamic.NewForConfig(config)
+	if err != nil {
+		return nil, fmt.Errorf("failed to create dynamic client for NodeGroupGrant: %w", err)
+	}
+	nggManager, err := nodegroupgrant.NewManager(dynamicClient, nodegroupgrant.DefaultSchedulerName)
+	if err != nil {
+		return nil, fmt.Errorf("failed to create NodeGroupGrant manager: %w", err)
+	}
+	nodegroupgrant.SetDefaultReader(nggManager)
 	scheduler := &Scheduler{
 		schedulerConf:  opt.SchedulerConf,
 		fileWatcher:    watcher,
 		cache:          cache,
 		schedulePeriod: opt.SchedulePeriod,
 		dumper:         schedcache.Dumper{Cache: cache, RootDir: opt.CacheDumpFileDir},
+		nggManager:     nggManager,
 	}
 
 	return scheduler, nil
@@ -84,6 +97,7 @@ func NewScheduler(config *rest.Config, opt *options.ServerOption) (*Scheduler, e
 func (pc *Scheduler) Run(stopCh <-chan struct{}) {
 	pc.loadSchedulerConf()
 	go pc.watchSchedulerConf(stopCh)
+	go pc.nggManager.Run(stopCh)
 	// Start cache for policy.
 	pc.cache.SetMetricsConf(pc.metricsConf)
 	pc.cache.Run(stopCh)
