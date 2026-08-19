@@ -153,7 +153,7 @@ spec:
             - -v=4
             - 2>&1
           image: docker.io/volcanosh/vc-webhook-manager:v1.12.4
-          imagePullPolicy: Always
+          imagePullPolicy: Never
           name: admission
           volumeMounts:
             - mountPath: /admission.local.config/certificates
@@ -251,7 +251,7 @@ spec:
       containers:
         - name: main
           image: docker.io/volcanosh/vc-webhook-manager:v1.12.4
-          imagePullPolicy: Always
+          imagePullPolicy: Never
           command: ["./gen-admission-secret.sh", "--service", "volcano-admission-service", "--namespace",
                     "volcano-system", "--secret", "volcano-admission-secret"]
           securityContext:
@@ -4565,7 +4565,7 @@ spec:
             - --worker-threads-for-podgroup=5
             - -v=4
             - 2>&1
-          imagePullPolicy: Always
+          imagePullPolicy: Never
           securityContext:
               allowPrivilegeEscalation: false
               capabilities:
@@ -4780,7 +4780,7 @@ spec:
           env:
             - name: DEBUG_SOCKET_DIR
               value: /tmp/klog-socks
-          imagePullPolicy: Always
+          imagePullPolicy: Never
           volumeMounts:
             - name: scheduler-config
               mountPath: /volcano.scheduler

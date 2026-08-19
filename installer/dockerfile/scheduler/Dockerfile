@@ -15,6 +15,7 @@
 FROM golang:1.23.7 AS builder
 WORKDIR /go/src/volcano.sh/
 COPY go.mod go.sum ./
+ENV GOPROXY=https://goproxy.cn,direct
 RUN go mod download
 ADD . volcano
 RUN cd volcano && make vc-scheduler
