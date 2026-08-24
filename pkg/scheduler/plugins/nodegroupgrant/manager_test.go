@@ -18,6 +18,7 @@ package nodegroupgrant
 
 import (
 	"testing"
+	"time"
 
 	"k8s.io/apimachinery/pkg/apis/meta/v1/unstructured"
 )
@@ -25,41 +26,78 @@ import (
 func TestManagerFailsClosed(t *testing.T) {
 	manager := newManager(nil, DefaultSchedulerName)
 
-	if ready, allowed := manager.NodeAllowed("node-1"); ready || allowed {
+	if ready, allowed := manager.NodeAllowed("demand-a", "node-1"); ready || allowed {
 		t.Fatalf("expected unsynchronized manager to fail closed, got ready=%t allowed=%t", ready, allowed)
 	}
 
 	markManagerReady(manager)
-	if ready, allowed := manager.NodeAllowed("node-1"); !ready || allowed {
+	if ready, allowed := manager.NodeAllowed("demand-a", "node-1"); !ready || allowed {
 		t.Fatalf("expected synchronized manager with no grants to reject node, got ready=%t allowed=%t", ready, allowed)
 	}
 }
 
-func TestManagerMaintainsMatchingGrantUnion(t *testing.T) {
+func TestManagerMaintainsGrantsByDemand(t *testing.T) {
 	manager := newManager(nil, DefaultSchedulerName)
+	now := time.Date(2026, time.August, 21, 10, 0, 0, 0, time.UTC)
+	manager.now = func() time.Time { return now }
 	markManagerReady(manager)
 
-	grantA := newGrant("grant-a", DefaultSchedulerName, "node-1", "node-2", "")
-	grantB := newGrant("grant-b", DefaultSchedulerName, "node-2", "node-3")
-	otherScheduler := newGrant("grant-other", "other-scheduler", "node-4")
+	grantA := newGrant("grant-a", DefaultSchedulerName, "demand-a", "Active", now, "node-1", "node-2", "")
+	grantA2 := newGrant("grant-a-2", DefaultSchedulerName, "demand-a", "Active", now, "node-4")
+	grantB := newGrant("grant-b", DefaultSchedulerName, "demand-b", "Active", now, "node-2", "node-3")
+	otherScheduler := newGrant("grant-other", "other-scheduler", "demand-a", "Active", now, "node-5")
+	inactive := newGrant("grant-inactive", DefaultSchedulerName, "demand-a", "Draining", now, "node-6")
+	missingLabel := newGrant("grant-missing-label", DefaultSchedulerName, "demand-a", "Active", now, "node-8")
+	missingLabel.SetLabels(nil)
+	if err := unstructured.SetNestedField(missingLabel.Object, "demand-a", "spec", "demandRef"); err != nil {
+		t.Fatal(err)
+	}
+	invalidTimestamp := newGrant("grant-invalid-timestamp", DefaultSchedulerName, "demand-a", "Active", now, "node-9")
+	if err := unstructured.SetNestedField(invalidTimestamp.Object, "not-a-timestamp", "spec", "timestamp"); err != nil {
+		t.Fatal(err)
+	}
 	manager.addOrUpdate(grantA)
+	manager.addOrUpdate(grantA2)
 	manager.addOrUpdate(grantB)
 	manager.addOrUpdate(otherScheduler)
+	manager.addOrUpdate(inactive)
+	manager.addOrUpdate(missingLabel)
+	manager.addOrUpdate(invalidTimestamp)
 
-	assertAllowed(t, manager, "node-1", true)
-	assertAllowed(t, manager, "node-2", true)
-	assertAllowed(t, manager, "node-3", true)
-	assertAllowed(t, manager, "node-4", false)
+	assertAllowed(t, manager, "demand-a", "node-1", true)
+	assertAllowed(t, manager, "demand-a", "node-2", true)
+	assertAllowed(t, manager, "demand-a", "node-3", false)
+	assertAllowed(t, manager, "demand-a", "node-4", true)
+	assertAllowed(t, manager, "demand-a", "node-5", false)
+	assertAllowed(t, manager, "demand-a", "node-6", false)
+	assertAllowed(t, manager, "demand-a", "node-8", false)
+	assertAllowed(t, manager, "demand-a", "node-9", false)
+	assertAllowed(t, manager, "demand-b", "node-1", false)
+	assertAllowed(t, manager, "demand-b", "node-2", true)
+	assertAllowed(t, manager, "demand-b", "node-3", true)
 
-	manager.addOrUpdate(newGrant("grant-a", DefaultSchedulerName, "node-5"))
-	assertAllowed(t, manager, "node-1", false)
-	assertAllowed(t, manager, "node-2", true)
-	assertAllowed(t, manager, "node-5", true)
+	manager.addOrUpdate(newGrant("grant-a", DefaultSchedulerName, "demand-a", "Active", now, "node-7"))
+	assertAllowed(t, manager, "demand-a", "node-1", false)
+	assertAllowed(t, manager, "demand-a", "node-2", false)
+	assertAllowed(t, manager, "demand-a", "node-4", true)
+	assertAllowed(t, manager, "demand-a", "node-7", true)
 
-	manager.delete(grantB)
-	assertAllowed(t, manager, "node-2", false)
-	assertAllowed(t, manager, "node-3", false)
-	assertAllowed(t, manager, "node-5", true)
+	manager.delete(grantA2)
+	assertAllowed(t, manager, "demand-a", "node-4", false)
+	assertAllowed(t, manager, "demand-a", "node-7", true)
+}
+
+func TestManagerExpiresGrantFromTimestamp(t *testing.T) {
+	manager := newManager(nil, DefaultSchedulerName)
+	heartbeat := time.Date(2026, time.August, 21, 10, 0, 0, 0, time.UTC)
+	now := heartbeat.Add(GrantHeartbeatTTL)
+	manager.now = func() time.Time { return now }
+	markManagerReady(manager)
+	manager.addOrUpdate(newGrant("grant-a", DefaultSchedulerName, "demand-a", "Active", heartbeat, "node-1"))
+
+	assertAllowed(t, manager, "demand-a", "node-1", true)
+	now = now.Add(time.Nanosecond)
+	assertAllowed(t, manager, "demand-a", "node-1", false)
 }
 
 func markManagerReady(manager *Manager) {
@@ -69,15 +107,15 @@ func markManagerReady(manager *Manager) {
 	manager.publishLocked()
 }
 
-func assertAllowed(t *testing.T, manager *Manager, nodeName string, want bool) {
+func assertAllowed(t *testing.T, manager *Manager, demandRef, nodeName string, want bool) {
 	t.Helper()
-	ready, got := manager.NodeAllowed(nodeName)
+	ready, got := manager.NodeAllowed(demandRef, nodeName)
 	if !ready || got != want {
-		t.Errorf("NodeAllowed(%q) = ready:%t allowed:%t, want ready:true allowed:%t", nodeName, ready, got, want)
+		t.Errorf("NodeAllowed(%q, %q) = ready:%t allowed:%t, want ready:true allowed:%t", demandRef, nodeName, ready, got, want)
 	}
 }
 
-func newGrant(name, schedulerName string, nodeNames ...string) *unstructured.Unstructured {
+func newGrant(name, schedulerName, demandRef, phase string, timestamp time.Time, nodeNames ...string) *unstructured.Unstructured {
 	nodes := make([]interface{}, 0, len(nodeNames))
 	for _, nodeName := range nodeNames {
 		nodes = append(nodes, map[string]interface{}{"name": nodeName})
@@ -88,10 +126,17 @@ func newGrant(name, schedulerName string, nodeNames ...string) *unstructured.Uns
 			"kind":       "NodeGroupGrant",
 			"metadata": map[string]interface{}{
 				"name": name,
+				"labels": map[string]interface{}{
+					DemandRefKey: demandRef,
+				},
 			},
 			"spec": map[string]interface{}{
 				"schedulerName": schedulerName,
+				"timestamp":     timestamp.Format(time.RFC3339Nano),
 				"nodes":         nodes,
+			},
+			"status": map[string]interface{}{
+				"phase": phase,
 			},
 		},
 	}

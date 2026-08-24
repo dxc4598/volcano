@@ -28,17 +28,18 @@ import (
 const (
 	PluginName       = "nodegroupgrant"
 	reasonNotReady   = "NodeGroupGrant cache is not ready"
-	reasonNotAllowed = "node is not listed in any NodeGroupGrant"
+	reasonNoDemand   = "PodGroup does not reference a NodeGroupDemand"
+	reasonNotAllowed = "node is not listed in an active NodeGroupGrant for the referenced demand"
 )
 
 // GrantReader provides the current NodeGroupGrant allow-list snapshot.
 type GrantReader interface {
-	NodeAllowed(nodeName string) (ready, allowed bool)
+	NodeAllowed(demandRef, nodeName string) (ready, allowed bool)
 }
 
 type unavailableReader struct{}
 
-func (unavailableReader) NodeAllowed(string) (bool, bool) {
+func (unavailableReader) NodeAllowed(string, string) (bool, bool) {
 	return false, false
 }
 
@@ -75,14 +76,18 @@ func (p *nodeGroupGrantPlugin) Name() string {
 }
 
 func (p *nodeGroupGrantPlugin) OnSessionOpen(ssn *framework.Session) {
-	ssn.AddPredicateFn(p.Name(), p.predicateFn())
+	ssn.AddPredicateFn(p.Name(), p.predicateFn(ssn))
 }
 
 func (p *nodeGroupGrantPlugin) OnSessionClose(*framework.Session) {}
 
-func (p *nodeGroupGrantPlugin) predicateFn() api.PredicateFn {
+func (p *nodeGroupGrantPlugin) predicateFn(ssn *framework.Session) api.PredicateFn {
 	return func(task *api.TaskInfo, node *api.NodeInfo) error {
-		ready, allowed := p.reader.NodeAllowed(node.Name)
+		demandRef := demandRefForTask(ssn, task)
+		if demandRef == "" {
+			return reject(task, node, reasonNoDemand)
+		}
+		ready, allowed := p.reader.NodeAllowed(demandRef, node.Name)
 		if ready && allowed {
 			return nil
 		}
@@ -93,10 +98,32 @@ func (p *nodeGroupGrantPlugin) predicateFn() api.PredicateFn {
 		}
 		klog.V(4).Infof("NodeGroupGrant rejected task %s/%s on node %s: %s",
 			task.Namespace, task.Name, node.Name, reason)
-		return api.NewFitErrWithStatus(task, node, &api.Status{
-			Code:   api.UnschedulableAndUnresolvable,
-			Reason: reason,
-			Plugin: PluginName,
-		})
+		return reject(task, node, reason)
 	}
+}
+
+func demandRefForTask(ssn *framework.Session, task *api.TaskInfo) string {
+	if job, found := ssn.Jobs[task.Job]; found && job.PodGroup != nil {
+		if demandRef := job.PodGroup.Labels[DemandRefKey]; demandRef != "" {
+			return demandRef
+		}
+		if demandRef := job.PodGroup.Annotations[DemandRefKey]; demandRef != "" {
+			return demandRef
+		}
+	}
+	if task.Pod != nil {
+		if demandRef := task.Pod.Labels[DemandRefKey]; demandRef != "" {
+			return demandRef
+		}
+		return task.Pod.Annotations[DemandRefKey]
+	}
+	return ""
+}
+
+func reject(task *api.TaskInfo, node *api.NodeInfo, reason string) error {
+	return api.NewFitErrWithStatus(task, node, &api.Status{
+		Code:   api.UnschedulableAndUnresolvable,
+		Reason: reason,
+		Plugin: PluginName,
+	})
 }

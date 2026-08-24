@@ -20,6 +20,7 @@ import (
 	"fmt"
 	"sync"
 	"sync/atomic"
+	"time"
 
 	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
 	"k8s.io/apimachinery/pkg/apis/meta/v1/unstructured"
@@ -30,7 +31,11 @@ import (
 	"k8s.io/klog/v2"
 )
 
-const DefaultSchedulerName = "volcano"
+const (
+	DefaultSchedulerName = "volcano"
+	DemandRefKey         = "scheduling.platform.example.io/demandRef"
+	GrantHeartbeatTTL    = 5 * time.Minute
+)
 
 // NodeGroupGrantGVR identifies the cluster-scoped NodeGroupGrant resource.
 var NodeGroupGrantGVR = schema.GroupVersionResource{
@@ -40,19 +45,26 @@ var NodeGroupGrantGVR = schema.GroupVersionResource{
 }
 
 type grantSnapshot struct {
-	ready bool
-	nodes map[string]struct{}
+	ready         bool
+	nodesByDemand map[string]map[string]time.Time
 }
 
-// Manager watches NodeGroupGrant resources and publishes an immutable union of
-// node names from grants assigned to this scheduler.
+type grantInfo struct {
+	demandRef string
+	expiresAt time.Time
+	nodes     map[string]struct{}
+}
+
+// Manager watches NodeGroupGrant resources and publishes immutable node sets
+// indexed by the NodeGroupDemand name in the demandRef label.
 type Manager struct {
 	schedulerName string
 	informer      cache.SharedIndexInformer
+	now           func() time.Time
 
 	mu       sync.Mutex
 	ready    bool
-	grants   map[string]map[string]struct{}
+	grants   map[string]grantInfo
 	snapshot atomic.Pointer[grantSnapshot]
 }
 
@@ -84,9 +96,10 @@ func newManager(informer cache.SharedIndexInformer, schedulerName string) *Manag
 	manager := &Manager{
 		schedulerName: schedulerName,
 		informer:      informer,
-		grants:        make(map[string]map[string]struct{}),
+		now:           time.Now,
+		grants:        make(map[string]grantInfo),
 	}
-	manager.snapshot.Store(&grantSnapshot{nodes: map[string]struct{}{}})
+	manager.snapshot.Store(&grantSnapshot{nodesByDemand: map[string]map[string]time.Time{}})
 	return manager
 }
 
@@ -102,23 +115,26 @@ func (m *Manager) Run(stopCh <-chan struct{}) {
 	m.mu.Lock()
 	m.ready = true
 	m.publishLocked()
-	nodeCount := len(m.snapshot.Load().nodes)
+	demandCount := len(m.snapshot.Load().nodesByDemand)
 	grantCount := len(m.grants)
 	m.mu.Unlock()
 
-	klog.Infof("NodeGroupGrant informer cache synced: scheduler=%s, grants=%d, allowedNodes=%d",
-		m.schedulerName, grantCount, nodeCount)
+	klog.Infof("NodeGroupGrant informer cache synced: scheduler=%s, grants=%d, demands=%d",
+		m.schedulerName, grantCount, demandCount)
 }
 
-// NodeAllowed returns whether the informer is ready and whether nodeName is
-// present in the union of all matching NodeGroupGrant objects.
-func (m *Manager) NodeAllowed(nodeName string) (ready, allowed bool) {
+// NodeAllowed returns whether the informer is ready and whether nodeName is in
+// a currently active, non-expired grant for demandRef.
+func (m *Manager) NodeAllowed(demandRef, nodeName string) (ready, allowed bool) {
 	snapshot := m.snapshot.Load()
 	if snapshot == nil || !snapshot.ready {
 		return false, false
 	}
-	_, allowed = snapshot.nodes[nodeName]
-	return true, allowed
+	expiresAt, found := snapshot.nodesByDemand[demandRef][nodeName]
+	if !found || m.now().After(expiresAt) {
+		return true, false
+	}
+	return true, true
 }
 
 func (m *Manager) addOrUpdate(obj interface{}) {
@@ -142,6 +158,34 @@ func (m *Manager) addOrUpdate(obj interface{}) {
 		m.removeGrant(key)
 		return
 	}
+	demandRef := grant.GetLabels()[DemandRefKey]
+	if demandRef == "" {
+		klog.V(3).Infof("Ignoring NodeGroupGrant %s without label %s", key, DemandRefKey)
+		m.removeGrant(key)
+		return
+	}
+	phase, found, err := unstructured.NestedString(grant.Object, "status", "phase")
+	if err != nil {
+		klog.Errorf("NodeGroupGrant %s has invalid status.phase: %v", key, err)
+	}
+	if err != nil || !found || phase != "Active" {
+		m.removeGrant(key)
+		return
+	}
+	timestamp, found, err := unstructured.NestedString(grant.Object, "spec", "timestamp")
+	if err != nil {
+		klog.Errorf("NodeGroupGrant %s has invalid spec.timestamp: %v", key, err)
+	}
+	if err != nil || !found {
+		m.removeGrant(key)
+		return
+	}
+	heartbeat, err := time.Parse(time.RFC3339, timestamp)
+	if err != nil {
+		klog.Errorf("NodeGroupGrant %s has malformed spec.timestamp %q: %v", key, timestamp, err)
+		m.removeGrant(key)
+		return
+	}
 
 	nodes := make(map[string]struct{})
 	items, found, err := unstructured.NestedSlice(grant.Object, "spec", "nodes")
@@ -161,11 +205,16 @@ func (m *Manager) addOrUpdate(obj interface{}) {
 	}
 
 	m.mu.Lock()
-	m.grants[key] = nodes
+	m.grants[key] = grantInfo{
+		demandRef: demandRef,
+		expiresAt: heartbeat.Add(GrantHeartbeatTTL),
+		nodes:     nodes,
+	}
 	m.publishLocked()
 	m.mu.Unlock()
 
-	klog.V(3).Infof("Applied NodeGroupGrant %s: scheduler=%s, nodes=%d", key, schedulerName, len(nodes))
+	klog.V(3).Infof("Applied NodeGroupGrant %s: scheduler=%s, demandRef=%s, nodes=%d, expiresAt=%s",
+		key, schedulerName, demandRef, len(nodes), heartbeat.Add(GrantHeartbeatTTL).Format(time.RFC3339))
 }
 
 func (m *Manager) delete(obj interface{}) {
@@ -187,11 +236,18 @@ func (m *Manager) removeGrant(key string) {
 }
 
 func (m *Manager) publishLocked() {
-	nodes := make(map[string]struct{})
-	for _, grantNodes := range m.grants {
-		for nodeName := range grantNodes {
-			nodes[nodeName] = struct{}{}
+	nodesByDemand := make(map[string]map[string]time.Time)
+	for _, grant := range m.grants {
+		nodes, found := nodesByDemand[grant.demandRef]
+		if !found {
+			nodes = make(map[string]time.Time)
+			nodesByDemand[grant.demandRef] = nodes
+		}
+		for nodeName := range grant.nodes {
+			if currentExpiry, found := nodes[nodeName]; !found || grant.expiresAt.After(currentExpiry) {
+				nodes[nodeName] = grant.expiresAt
+			}
 		}
 	}
-	m.snapshot.Store(&grantSnapshot{ready: m.ready, nodes: nodes})
+	m.snapshot.Store(&grantSnapshot{ready: m.ready, nodesByDemand: nodesByDemand})
 }
