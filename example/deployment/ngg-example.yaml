@@ -1,0 +1,61 @@
+apiVersion: scheduling.platform.example.io/v1alpha1
+kind: NodeGroupGrant
+metadata:
+  name: ngg-spark-zone-a
+  labels:
+    scheduling.platform.example.io/scheduler: volcano
+    scheduling.platform.example.io/demandRef: spark-test
+spec:
+  schedulerName: volcano
+  version: "v1"
+  timestamp: "2026-08-24T08:00:00Z"
+  source: normal
+  demandRef: spark-test
+  nodes:
+  - name: volcano-m02
+    score: 85
+    resources:
+      cpuAvailable: "8000m"
+      memoryAvailable: "32Gi"
+      throughput5mAvg: "9Gbps"
+    topology:
+      dataCenter: dc-bj-1
+      convergenceSwitch: 10.0.1.1
+      accessSwitch: 10.0.1.10
+      subnet: 10.0.1.0/24
+      rack: rack-01
+      hops: 2
+      networkReachable:
+      - ozone
+      - shuffle
+  - name: volcano-m03
+    score: 72
+    resources:
+      cpuAvailable: "5000m"
+      memoryAvailable: "20Gi"
+      throughput5mAvg: "6Gbps"
+    topology:
+      dataCenter: dc-bj-1
+      convergenceSwitch: 10.0.1.1
+      accessSwitch: 10.0.1.10
+      subnet: 10.0.1.0/24
+      rack: rack-01
+      hops: 2
+      networkReachable:
+      - ozone
+      - shuffle
+status:
+  phase: Active
+  resolvedCapacity:
+    nodes: 3
+    cpu: "17000m"
+    memory: "68Gi"
+  consumer:
+    acceptedGeneration: 5
+    used:
+      cpu: "7200m"
+      memory: "28Gi"
+    drain:
+      requestId: ""
+      remainingPods: 0
+      blockers: []

@@ -18,6 +18,8 @@ package nodegroupgrant
 
 import (
 	"fmt"
+	"sort"
+	"strings"
 	"sync"
 	"sync/atomic"
 	"time"
@@ -35,6 +37,15 @@ const (
 	DefaultSchedulerName = "volcano"
 	DemandRefKey         = "scheduling.platform.example.io/demandRef"
 	GrantHeartbeatTTL    = 5 * time.Minute
+
+	ReasonDemandRefMissing   = "NodeGroupDemandRefMissing"
+	ReasonGrantNotFound      = "NodeGroupGrantNotFound"
+	ReasonGrantInactive      = "NodeGroupGrantInactive"
+	ReasonHeartbeatExpired   = "NodeGroupGrantHeartbeatExpired"
+	ReasonInvalidTimestamp   = "NodeGroupGrantInvalidTimestamp"
+	ReasonGrantEmpty         = "NodeGroupGrantEmpty"
+	ReasonGrantCacheNotReady = "NodeGroupGrantCacheNotReady"
+	ReasonGrantAvailable     = "NodeGroupGrantAvailable"
 )
 
 // NodeGroupGrantGVR identifies the cluster-scoped NodeGroupGrant resource.
@@ -45,18 +56,31 @@ var NodeGroupGrantGVR = schema.GroupVersionResource{
 }
 
 type grantSnapshot struct {
-	ready         bool
-	nodesByDemand map[string]map[string]time.Time
+	ready          bool
+	grantsByDemand map[string][]grantInfo
 }
 
 type grantInfo struct {
-	demandRef string
-	expiresAt time.Time
-	nodes     map[string]struct{}
+	demandRef      string
+	name           string
+	phase          string
+	timestampValid bool
+	expiresAt      time.Time
+	nodes          map[string]struct{}
 }
 
-// Manager watches NodeGroupGrant resources and publishes immutable node sets
-// indexed by the NodeGroupDemand name in the demandRef label.
+// GrantResult describes both PodGroup-level grant availability and the
+// node-specific predicate decision. Reason values are stable API identifiers;
+// Message is intended for users and events.
+type GrantResult struct {
+	Available bool
+	Allowed   bool
+	Reason    string
+	Message   string
+}
+
+// Manager watches NodeGroupGrant resources and publishes immutable grant
+// snapshots indexed by the NodeGroupDemand name in the demandRef label.
 type Manager struct {
 	schedulerName string
 	informer      cache.SharedIndexInformer
@@ -99,7 +123,7 @@ func newManager(informer cache.SharedIndexInformer, schedulerName string) *Manag
 		now:           time.Now,
 		grants:        make(map[string]grantInfo),
 	}
-	manager.snapshot.Store(&grantSnapshot{nodesByDemand: map[string]map[string]time.Time{}})
+	manager.snapshot.Store(&grantSnapshot{grantsByDemand: map[string][]grantInfo{}})
 	return manager
 }
 
@@ -115,7 +139,7 @@ func (m *Manager) Run(stopCh <-chan struct{}) {
 	m.mu.Lock()
 	m.ready = true
 	m.publishLocked()
-	demandCount := len(m.snapshot.Load().nodesByDemand)
+	demandCount := len(m.snapshot.Load().grantsByDemand)
 	grantCount := len(m.grants)
 	m.mu.Unlock()
 
@@ -123,18 +147,91 @@ func (m *Manager) Run(stopCh <-chan struct{}) {
 		m.schedulerName, grantCount, demandCount)
 }
 
-// NodeAllowed returns whether the informer is ready and whether nodeName is in
-// a currently active, non-expired grant for demandRef.
-func (m *Manager) NodeAllowed(demandRef, nodeName string) (ready, allowed bool) {
+// NodeAllowed returns a structured grant evaluation for demandRef. When
+// nodeName is empty, Allowed is not meaningful and the result can be used for
+// PodGroup-level feedback.
+func (m *Manager) NodeAllowed(demandRef, nodeName string) GrantResult {
 	snapshot := m.snapshot.Load()
 	if snapshot == nil || !snapshot.ready {
-		return false, false
+		return GrantResult{
+			Reason:  ReasonGrantCacheNotReady,
+			Message: "NodeGroupGrant cache is not ready",
+		}
 	}
-	expiresAt, found := snapshot.nodesByDemand[demandRef][nodeName]
-	if !found || m.now().After(expiresAt) {
-		return true, false
+
+	grants := snapshot.grantsByDemand[demandRef]
+	if len(grants) == 0 {
+		return GrantResult{
+			Reason:  ReasonGrantNotFound,
+			Message: fmt.Sprintf("No NodeGroupGrant found for demand %q", demandRef),
+		}
 	}
-	return true, true
+
+	allowedNodes := make(map[string]struct{})
+	availableGrants := make([]string, 0, len(grants))
+	now := m.now()
+	for _, grant := range grants {
+		if grant.phase != "Active" || !grant.timestampValid || now.After(grant.expiresAt) || len(grant.nodes) == 0 {
+			continue
+		}
+		availableGrants = append(availableGrants, grant.name)
+		for name := range grant.nodes {
+			allowedNodes[name] = struct{}{}
+		}
+	}
+
+	if len(availableGrants) > 0 {
+		_, allowed := allowedNodes[nodeName]
+		return GrantResult{
+			Available: true,
+			Allowed:   allowed,
+			Reason:    ReasonGrantAvailable,
+			Message:   availableMessage(demandRef, availableGrants, len(allowedNodes)),
+		}
+	}
+
+	// grants is sorted by name when the snapshot is published. Choosing the
+	// first entry keeps diagnostics stable if several unusable grants exist.
+	return unavailableGrantResult(grants[0], now)
+}
+
+func availableMessage(demandRef string, grantNames []string, nodeCount int) string {
+	if len(grantNames) == 1 {
+		return fmt.Sprintf("NodeGroupGrant %s is active and contains %d nodes", grantNames[0], nodeCount)
+	}
+	return fmt.Sprintf("%d active NodeGroupGrants for demand %s contain %d unique nodes: %s",
+		len(grantNames), demandRef, nodeCount, strings.Join(grantNames, ", "))
+}
+
+func unavailableGrantResult(grant grantInfo, now time.Time) GrantResult {
+	if grant.phase != "Active" {
+		phase := grant.phase
+		if phase == "" {
+			phase = "Unknown"
+		}
+		return GrantResult{
+			Reason:  ReasonGrantInactive,
+			Message: fmt.Sprintf("NodeGroupGrant %s is not active, current phase is %s", grant.name, phase),
+		}
+	}
+	if !grant.timestampValid {
+		return GrantResult{
+			Reason:  ReasonInvalidTimestamp,
+			Message: fmt.Sprintf("NodeGroupGrant %s has an invalid timestamp", grant.name),
+		}
+	}
+	if now.After(grant.expiresAt) {
+		return GrantResult{
+			Reason: ReasonHeartbeatExpired,
+			Message: fmt.Sprintf(
+				"NodeGroupGrant %s for demand %s expired at %s; waiting for the platform controller to refresh it",
+				grant.name, grant.demandRef, grant.expiresAt.UTC().Format(time.RFC3339)),
+		}
+	}
+	return GrantResult{
+		Reason:  ReasonGrantEmpty,
+		Message: fmt.Sprintf("NodeGroupGrant %s contains no nodes", grant.name),
+	}
 }
 
 func (m *Manager) addOrUpdate(obj interface{}) {
@@ -168,23 +265,25 @@ func (m *Manager) addOrUpdate(obj interface{}) {
 	if err != nil {
 		klog.Errorf("NodeGroupGrant %s has invalid status.phase: %v", key, err)
 	}
-	if err != nil || !found || phase != "Active" {
-		m.removeGrant(key)
-		return
+	if err != nil || !found {
+		phase = ""
 	}
 	timestamp, found, err := unstructured.NestedString(grant.Object, "spec", "timestamp")
 	if err != nil {
 		klog.Errorf("NodeGroupGrant %s has invalid spec.timestamp: %v", key, err)
 	}
-	if err != nil || !found {
-		m.removeGrant(key)
-		return
+	timestampValid := err == nil && found
+	heartbeat := time.Time{}
+	if timestampValid {
+		heartbeat, err = time.Parse(time.RFC3339, timestamp)
+		timestampValid = err == nil
 	}
-	heartbeat, err := time.Parse(time.RFC3339, timestamp)
-	if err != nil {
+	if found && err != nil {
 		klog.Errorf("NodeGroupGrant %s has malformed spec.timestamp %q: %v", key, timestamp, err)
-		m.removeGrant(key)
-		return
+	}
+	expiresAt := time.Time{}
+	if timestampValid {
+		expiresAt = heartbeat.Add(GrantHeartbeatTTL)
 	}
 
 	nodes := make(map[string]struct{})
@@ -206,15 +305,22 @@ func (m *Manager) addOrUpdate(obj interface{}) {
 
 	m.mu.Lock()
 	m.grants[key] = grantInfo{
-		demandRef: demandRef,
-		expiresAt: heartbeat.Add(GrantHeartbeatTTL),
-		nodes:     nodes,
+		demandRef:      demandRef,
+		name:           grant.GetName(),
+		phase:          phase,
+		timestampValid: timestampValid,
+		expiresAt:      expiresAt,
+		nodes:          nodes,
 	}
 	m.publishLocked()
 	m.mu.Unlock()
 
-	klog.V(3).Infof("Applied NodeGroupGrant %s: scheduler=%s, demandRef=%s, nodes=%d, expiresAt=%s",
-		key, schedulerName, demandRef, len(nodes), heartbeat.Add(GrantHeartbeatTTL).Format(time.RFC3339))
+	expiresAtMessage := "<invalid>"
+	if timestampValid {
+		expiresAtMessage = expiresAt.Format(time.RFC3339)
+	}
+	klog.V(3).Infof("Applied NodeGroupGrant %s: scheduler=%s, demandRef=%s, phase=%s, timestampValid=%t, nodes=%d, expiresAt=%s",
+		key, schedulerName, demandRef, phase, timestampValid, len(nodes), expiresAtMessage)
 }
 
 func (m *Manager) delete(obj interface{}) {
@@ -236,18 +342,14 @@ func (m *Manager) removeGrant(key string) {
 }
 
 func (m *Manager) publishLocked() {
-	nodesByDemand := make(map[string]map[string]time.Time)
+	grantsByDemand := make(map[string][]grantInfo)
 	for _, grant := range m.grants {
-		nodes, found := nodesByDemand[grant.demandRef]
-		if !found {
-			nodes = make(map[string]time.Time)
-			nodesByDemand[grant.demandRef] = nodes
-		}
-		for nodeName := range grant.nodes {
-			if currentExpiry, found := nodes[nodeName]; !found || grant.expiresAt.After(currentExpiry) {
-				nodes[nodeName] = grant.expiresAt
-			}
-		}
+		grantsByDemand[grant.demandRef] = append(grantsByDemand[grant.demandRef], grant)
 	}
-	m.snapshot.Store(&grantSnapshot{ready: m.ready, nodesByDemand: nodesByDemand})
+	for demandRef := range grantsByDemand {
+		sort.Slice(grantsByDemand[demandRef], func(i, j int) bool {
+			return grantsByDemand[demandRef][i].name < grantsByDemand[demandRef][j].name
+		})
+	}
+	m.snapshot.Store(&grantSnapshot{ready: m.ready, grantsByDemand: grantsByDemand})
 }

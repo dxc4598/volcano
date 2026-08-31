@@ -1,3 +1,14 @@
+apiVersion: scheduling.volcano.sh/v1beta1
+kind: PodGroup
+metadata:
+  name: nginx-ngg-test
+  namespace: default
+  labels:
+    scheduling.platform.example.io/demandRef: spark-test
+spec:
+  minMember: 1
+  queue: test
+---
 apiVersion: apps/v1
 kind: Deployment
 metadata:
@@ -16,7 +27,8 @@ spec:
       annotations:
         #create test queue and use this annotation
         #to make deployment be scheduled into test queue
-        scheduling.volcano.sh/queue-name: test
+        #scheduling.volcano.sh/queue-name: test
+        scheduling.k8s.io/group-name: nginx-ngg-test
     spec:
       # set spec.schedulerName to 'volcano' instead of
       # 'default-scheduler' for deployment.

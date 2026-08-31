@@ -26,13 +26,13 @@ import (
 func TestManagerFailsClosed(t *testing.T) {
 	manager := newManager(nil, DefaultSchedulerName)
 
-	if ready, allowed := manager.NodeAllowed("demand-a", "node-1"); ready || allowed {
-		t.Fatalf("expected unsynchronized manager to fail closed, got ready=%t allowed=%t", ready, allowed)
+	if result := manager.NodeAllowed("demand-a", "node-1"); result.Available || result.Allowed || result.Reason != ReasonGrantCacheNotReady {
+		t.Fatalf("expected cache-not-ready result, got %#v", result)
 	}
 
 	markManagerReady(manager)
-	if ready, allowed := manager.NodeAllowed("demand-a", "node-1"); !ready || allowed {
-		t.Fatalf("expected synchronized manager with no grants to reject node, got ready=%t allowed=%t", ready, allowed)
+	if result := manager.NodeAllowed("demand-a", "node-1"); result.Available || result.Allowed || result.Reason != ReasonGrantNotFound {
+		t.Fatalf("expected not-found result, got %#v", result)
 	}
 }
 
@@ -75,6 +75,10 @@ func TestManagerMaintainsGrantsByDemand(t *testing.T) {
 	assertAllowed(t, manager, "demand-b", "node-1", false)
 	assertAllowed(t, manager, "demand-b", "node-2", true)
 	assertAllowed(t, manager, "demand-b", "node-3", true)
+	result := manager.NodeAllowed("demand-a", "")
+	if !result.Available || result.Reason != ReasonGrantAvailable || result.Message != "2 active NodeGroupGrants for demand demand-a contain 3 unique nodes: grant-a, grant-a-2" {
+		t.Fatalf("unexpected demand-a availability result: %#v", result)
+	}
 
 	manager.addOrUpdate(newGrant("grant-a", DefaultSchedulerName, "demand-a", "Active", now, "node-7"))
 	assertAllowed(t, manager, "demand-a", "node-1", false)
@@ -97,7 +101,100 @@ func TestManagerExpiresGrantFromTimestamp(t *testing.T) {
 
 	assertAllowed(t, manager, "demand-a", "node-1", true)
 	now = now.Add(time.Nanosecond)
-	assertAllowed(t, manager, "demand-a", "node-1", false)
+	result := manager.NodeAllowed("demand-a", "node-1")
+	if result.Available || result.Allowed || result.Reason != ReasonHeartbeatExpired {
+		t.Fatalf("expected expired result, got %#v", result)
+	}
+	wantMessage := "NodeGroupGrant grant-a for demand demand-a expired at 2026-08-21T10:05:00Z; waiting for the platform controller to refresh it"
+	if result.Message != wantMessage {
+		t.Fatalf("expired message = %q, want %q", result.Message, wantMessage)
+	}
+}
+
+func TestManagerReturnsUnusableGrantReasons(t *testing.T) {
+	now := time.Date(2026, time.August, 21, 10, 0, 0, 0, time.UTC)
+	tests := []struct {
+		name        string
+		grant       *unstructured.Unstructured
+		wantReason  string
+		wantMessage string
+	}{
+		{
+			name:        "inactive",
+			grant:       newGrant("grant-inactive", DefaultSchedulerName, "demand-a", "Draining", now, "node-1"),
+			wantReason:  ReasonGrantInactive,
+			wantMessage: "NodeGroupGrant grant-inactive is not active, current phase is Draining",
+		},
+		{
+			name:        "empty",
+			grant:       newGrant("grant-empty", DefaultSchedulerName, "demand-a", "Active", now),
+			wantReason:  ReasonGrantEmpty,
+			wantMessage: "NodeGroupGrant grant-empty contains no nodes",
+		},
+	}
+
+	invalidTimestamp := newGrant("grant-invalid", DefaultSchedulerName, "demand-a", "Active", now, "node-1")
+	if err := unstructured.SetNestedField(invalidTimestamp.Object, "not-a-timestamp", "spec", "timestamp"); err != nil {
+		t.Fatal(err)
+	}
+	missingTimestamp := newGrant("grant-missing-timestamp", DefaultSchedulerName, "demand-a", "Active", now, "node-1")
+	unstructured.RemoveNestedField(missingTimestamp.Object, "spec", "timestamp")
+	tests = append(tests, struct {
+		name        string
+		grant       *unstructured.Unstructured
+		wantReason  string
+		wantMessage string
+	}{
+		name:        "invalid timestamp",
+		grant:       invalidTimestamp,
+		wantReason:  ReasonInvalidTimestamp,
+		wantMessage: "NodeGroupGrant grant-invalid has an invalid timestamp",
+	}, struct {
+		name        string
+		grant       *unstructured.Unstructured
+		wantReason  string
+		wantMessage string
+	}{
+		name:        "missing timestamp",
+		grant:       missingTimestamp,
+		wantReason:  ReasonInvalidTimestamp,
+		wantMessage: "NodeGroupGrant grant-missing-timestamp has an invalid timestamp",
+	})
+
+	for _, test := range tests {
+		t.Run(test.name, func(t *testing.T) {
+			manager := newManager(nil, DefaultSchedulerName)
+			manager.now = func() time.Time { return now }
+			markManagerReady(manager)
+			manager.addOrUpdate(test.grant)
+
+			result := manager.NodeAllowed("demand-a", "node-1")
+			if result.Available || result.Allowed || result.Reason != test.wantReason || result.Message != test.wantMessage {
+				t.Fatalf("unexpected result: %#v", result)
+			}
+		})
+	}
+}
+
+func TestManagerIgnoresGrantWithoutMatchingMetadata(t *testing.T) {
+	now := time.Date(2026, time.August, 21, 10, 0, 0, 0, time.UTC)
+	manager := newManager(nil, DefaultSchedulerName)
+	manager.now = func() time.Time { return now }
+	markManagerReady(manager)
+
+	otherScheduler := newGrant("grant-other", "other-scheduler", "demand-a", "Active", now, "node-1")
+	missingLabel := newGrant("grant-missing-label", DefaultSchedulerName, "demand-a", "Active", now, "node-1")
+	missingLabel.SetLabels(nil)
+	if err := unstructured.SetNestedField(missingLabel.Object, "demand-a", "spec", "demandRef"); err != nil {
+		t.Fatal(err)
+	}
+	manager.addOrUpdate(otherScheduler)
+	manager.addOrUpdate(missingLabel)
+
+	result := manager.NodeAllowed("demand-a", "node-1")
+	if result.Reason != ReasonGrantNotFound {
+		t.Fatalf("expected grants with wrong scheduler or missing label to be ignored, got %#v", result)
+	}
 }
 
 func markManagerReady(manager *Manager) {
@@ -109,9 +206,9 @@ func markManagerReady(manager *Manager) {
 
 func assertAllowed(t *testing.T, manager *Manager, demandRef, nodeName string, want bool) {
 	t.Helper()
-	ready, got := manager.NodeAllowed(demandRef, nodeName)
-	if !ready || got != want {
-		t.Errorf("NodeAllowed(%q, %q) = ready:%t allowed:%t, want ready:true allowed:%t", demandRef, nodeName, ready, got, want)
+	result := manager.NodeAllowed(demandRef, nodeName)
+	if !result.Available || result.Allowed != want || result.Reason != ReasonGrantAvailable {
+		t.Errorf("NodeAllowed(%q, %q) = %#v, want available:true allowed:%t", demandRef, nodeName, result, want)
 	}
 }
 
